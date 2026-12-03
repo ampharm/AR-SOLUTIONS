@@ -1,0 +1,585 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { registerSW } from 'virtual:pwa-register';
+
+export type UpdatePhase = 'idle' | 'checking' | 'downloading' | 'ready' | 'up-to-date';
+export type UpdateInstallMode = 'auto' | 'manual';
+
+export interface ReleaseInfo {
+  version: string;
+  buildId: string;
+  releasedAt?: string;
+  title: string;
+  summary: string;
+}
+
+export interface JustUpdatedNotice {
+  previousVersion: string;
+  version: string;
+  title: string;
+  summary: string;
+}
+
+export interface ReleaseHistoryEntry {
+  version: string;
+  title: string;
+  highlights: string[];
+}
+
+export const RELEASE_HISTORY: ReleaseHistoryEntry[] = [
+  {
+    version: '2.5.0',
+    title: 'Direct In-App Version Updater & Release Center',
+    highlights: [
+      'Click the version badge anytime to check, sync, and update directly to the latest version in-app.',
+      'Choose between Automatic Install (4s) or 1-Click Direct Update on every release.',
+      'Automatic cache-refresh reload preserves all accounts, methods, batch tables, and audit trails.',
+    ],
+  },
+  {
+    version: '2.4.0',
+    title: 'Compendial Monographs, Multi-Format Reports & AMAN Watermark',
+    highlights: [
+      'Complete USP/EP/IP monograph specs across 3,040+ pharmacopeial & clinical drug profiles.',
+      'Pre-download report format selector (RSD, Batch Table, Method, Full) in PDF & CSV.',
+      'Subtle AMAN watermark on application backdrop and all exported PDF certificates.',
+    ],
+  },
+  {
+    version: '2.3.0',
+    title: 'App Icon Chromatogram Backdrop & Auto-Update Sync',
+    highlights: [
+      'Navy-cobalt chromatogram canvas background aligned with the AR Solutions icon.',
+      'Background service worker auto-update polling and desktop notification alerts.',
+    ],
+  },
+  {
+    version: '2.2.0',
+    title: 'Single-Sign Admin Batch Approval & Manual Integration',
+    highlights: [
+      'Single-compound standard execution runs 1 vial per selected method.',
+      'Candidate-controlled peak integration with single-sign Admin review & Final Batch PDF.',
+    ],
+  },
+];
+
+interface AppUpdateContextValue {
+  currentVersion: string;
+  currentBuildId: string;
+  updatePhase: UpdatePhase;
+  installMode: UpdateInstallMode;
+  pendingRelease: ReleaseInfo | null;
+  remoteRelease: ReleaseInfo | null;
+  hasRemoteUpdate: boolean;
+  justUpdated: JustUpdatedNotice | null;
+  autoApplySeconds: number | null;
+  autoReloadPaused: boolean;
+  lastCheckedAt: string | null;
+  statusMessage: string | null;
+  isUpdatingNow: boolean;
+  isUpdateModalOpen: boolean;
+  notificationPermission: NotificationPermission | 'unsupported';
+  checkForUpdates: (userInitiated?: boolean) => Promise<void>;
+  applyUpdateNow: () => Promise<void>;
+  forceDirectUpdate: () => Promise<void>;
+  setInstallMode: (mode: UpdateInstallMode) => void;
+  pauseAutoReload: () => void;
+  dismissJustUpdated: () => void;
+  openUpdateModal: () => void;
+  closeUpdateModal: () => void;
+  requestNotificationPermission: () => Promise<NotificationPermission | 'unsupported'>;
+}
+
+const AppUpdateContext = createContext<AppUpdateContextValue | null>(null);
+
+const STORAGE_KEYS = {
+  version: 'ars_app_version_v1',
+  buildId: 'ars_app_build_v1',
+  pendingTitle: 'ars_pending_update_title_v1',
+  pendingSummary: 'ars_pending_update_summary_v1',
+  installMode: 'ars_update_install_mode_v1',
+};
+
+const CURRENT_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.5.0';
+const CURRENT_BUILD_ID = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : '2.5.0';
+const DEFAULT_RELEASE_SUMMARY =
+  'Added direct in-app version updater with 1-click update, live server version check, release history, and configurable auto/manual update mode.';
+
+function getNotificationSupport(): NotificationPermission | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return Notification.permission;
+}
+
+function sendBrowserUpdateNotification(title: string, body: string): void {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+  try {
+    new Notification(title, {
+      body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag: 'ar-solutions-auto-update',
+    });
+  } catch {
+    // Some embedded contexts restrict Notification constructor; ignore cleanly
+  }
+}
+
+async function clearRuntimeAssetCaches(): Promise<void> {
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  try {
+    const keys = await window.caches.keys();
+    await Promise.all(keys.map((key) => window.caches.delete(key)));
+  } catch {
+    // Ignore cache API restrictions
+  }
+}
+
+export function AppUpdateProvider({ children }: { children: React.ReactNode }) {
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase>('idle');
+  const [installMode, setInstallModeState] = useState<UpdateInstallMode>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.installMode);
+      return saved === 'manual' ? 'manual' : 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
+  const [pendingRelease, setPendingRelease] = useState<ReleaseInfo | null>(null);
+  const [remoteRelease, setRemoteRelease] = useState<ReleaseInfo | null>(null);
+  const [isUpdatingNow, setIsUpdatingNow] = useState(false);
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+
+  const [justUpdated, setJustUpdated] = useState<JustUpdatedNotice | null>(() => {
+    try {
+      const prevVer = localStorage.getItem(STORAGE_KEYS.version);
+      const prevBuild = localStorage.getItem(STORAGE_KEYS.buildId);
+      const hasExistingUserState = Boolean(
+        localStorage.getItem('ars_hplc_users_v1') ||
+          localStorage.getItem('ars_hplc_runs_v1') ||
+          localStorage.getItem('ars_hplc_is_auth_v1')
+      );
+
+      const upgradedVersion = prevVer && prevVer !== CURRENT_VERSION;
+      const upgradedBuild = prevBuild && prevBuild !== CURRENT_BUILD_ID;
+      const legacyExistingUser = !prevVer && hasExistingUserState;
+
+      if (upgradedVersion || upgradedBuild || legacyExistingUser) {
+        const customTitle = localStorage.getItem(STORAGE_KEYS.pendingTitle);
+        const customSummary = localStorage.getItem(STORAGE_KEYS.pendingSummary);
+        localStorage.removeItem(STORAGE_KEYS.pendingTitle);
+        localStorage.removeItem(STORAGE_KEYS.pendingSummary);
+        return {
+          previousVersion: prevVer || '2.4.0',
+          version: CURRENT_VERSION,
+          title: customTitle || `AR Solutions Updated to v${CURRENT_VERSION}`,
+          summary: customSummary || DEFAULT_RELEASE_SUMMARY,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  const [autoApplySeconds, setAutoApplySeconds] = useState<number | null>(null);
+  const [autoReloadPaused, setAutoReloadPaused] = useState(false);
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(getNotificationSupport);
+
+  const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
+  const updateSwFnRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
+  const reloadingRef = useRef(false);
+  const installModeRef = useRef<UpdateInstallMode>(installMode);
+
+  useEffect(() => {
+    installModeRef.current = installMode;
+  }, [installMode]);
+
+  const setInstallMode = useCallback((mode: UpdateInstallMode) => {
+    setInstallModeState(mode);
+    installModeRef.current = mode;
+    try {
+      localStorage.setItem(STORAGE_KEYS.installMode, mode);
+    } catch {
+      // ignore
+    }
+    if (mode === 'manual') {
+      setAutoReloadPaused(true);
+      setAutoApplySeconds(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.version, CURRENT_VERSION);
+      localStorage.setItem(STORAGE_KEYS.buildId, CURRENT_BUILD_ID);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (justUpdated) {
+      sendBrowserUpdateNotification(justUpdated.title, justUpdated.summary);
+    }
+  }, [justUpdated]);
+
+  const applyUpdateNow = useCallback(async () => {
+    if (reloadingRef.current) return;
+    reloadingRef.current = true;
+    setIsUpdatingNow(true);
+    try {
+      const target = pendingRelease || remoteRelease;
+      if (target) {
+        localStorage.setItem(STORAGE_KEYS.pendingTitle, `Updated Directly to ${target.title}`);
+        localStorage.setItem(STORAGE_KEYS.pendingSummary, target.summary);
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
+      if (registrationRef.current) {
+        await registrationRef.current.update();
+        if (registrationRef.current.waiting) {
+          registrationRef.current.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+      }
+      await clearRuntimeAssetCaches();
+    } catch {
+      // Proceed to reload even if SW update throws
+    }
+
+    if (updateSwFnRef.current) {
+      try {
+        await updateSwFnRef.current(true);
+      } catch {
+        window.location.reload();
+      }
+    } else {
+      window.location.reload();
+    }
+  }, [pendingRelease, remoteRelease]);
+
+  const forceDirectUpdate = useCallback(async () => {
+    if (reloadingRef.current) return;
+    setIsUpdatingNow(true);
+    setUpdatePhase('downloading');
+    setStatusMessage('Fetching latest application version directly from server…');
+
+    try {
+      const res = await fetch(`/version.json?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      if (res.ok) {
+        const remote = (await res.json()) as ReleaseInfo;
+        setRemoteRelease(remote);
+        setPendingRelease(remote);
+        try {
+          localStorage.setItem(STORAGE_KEYS.pendingTitle, `Updated Directly to ${remote.title}`);
+          localStorage.setItem(STORAGE_KEYS.pendingSummary, remote.summary);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // Continue syncing via SW/cache purge
+    }
+
+    await applyUpdateNow();
+  }, [applyUpdateNow]);
+
+  const checkForUpdates = useCallback(async (userInitiated = false) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (userInitiated) {
+        setStatusMessage('Offline — updates will become available once back online.');
+        setTimeout(() => setStatusMessage(null), 3500);
+      }
+      return;
+    }
+
+    if (userInitiated) {
+      setUpdatePhase((prev) => (prev === 'downloading' || prev === 'ready' ? prev : 'checking'));
+    }
+
+    try {
+      if (registrationRef.current) {
+        await registrationRef.current.update();
+      }
+
+      const res = await fetch(`/version.json?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+
+      setLastCheckedAt(new Date().toISOString());
+
+      if (res.ok) {
+        const remote = (await res.json()) as ReleaseInfo;
+        setRemoteRelease(remote);
+        const isNewerVersion =
+          Boolean(remote.version) && remote.version !== CURRENT_VERSION;
+        const isNewerBuild =
+          Boolean(remote.buildId) && remote.buildId !== CURRENT_BUILD_ID;
+
+        if (isNewerVersion || isNewerBuild) {
+          setPendingRelease(remote);
+          try {
+            localStorage.setItem(STORAGE_KEYS.pendingTitle, `Updated to ${remote.title}`);
+            localStorage.setItem(STORAGE_KEYS.pendingSummary, remote.summary);
+          } catch {
+            // ignore
+          }
+
+          const isManual = installModeRef.current === 'manual';
+          setUpdatePhase((prev) => (prev === 'ready' ? 'ready' : 'downloading'));
+          setStatusMessage(
+            isManual
+              ? `New version ${remote.title} is available — click Update Now to install directly.`
+              : `New update ${remote.title} found — ready to install.`
+          );
+          sendBrowserUpdateNotification(
+            `AR Solutions Update (${remote.title})`,
+            isManual
+              ? `Version v${remote.version} is ready. Open AR Solutions and click Update Now.`
+              : `Installing new software changes: ${remote.summary}`
+          );
+
+          const markReady = () => {
+            setUpdatePhase('ready');
+            if (installModeRef.current === 'manual') {
+              setAutoReloadPaused(true);
+              setAutoApplySeconds(null);
+            } else {
+              setAutoReloadPaused(false);
+              setAutoApplySeconds((s) => (s === null ? 4 : s));
+            }
+          };
+
+          if (registrationRef.current) {
+            await registrationRef.current.update();
+            if (!registrationRef.current.installing) {
+              markReady();
+            }
+          } else {
+            markReady();
+          }
+          return;
+        }
+      }
+
+      if (userInitiated) {
+        setUpdatePhase('up-to-date');
+        setStatusMessage(`AR Solutions v${CURRENT_VERSION} is up to date.`);
+        setTimeout(() => {
+          setUpdatePhase((p) => (p === 'up-to-date' ? 'idle' : p));
+          setStatusMessage(null);
+        }, 3000);
+      }
+    } catch {
+      if (userInitiated) {
+        setUpdatePhase('idle');
+        setStatusMessage('Unable to reach update server right now.');
+        setTimeout(() => setStatusMessage(null), 3000);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    let intervalId: number | undefined;
+    let refreshing = false;
+
+    const triggerReadyState = () => {
+      setUpdatePhase('ready');
+      if (installModeRef.current === 'manual') {
+        setAutoReloadPaused(true);
+        setAutoApplySeconds(null);
+      } else {
+        setAutoReloadPaused(false);
+        setAutoApplySeconds((prev) => (prev === null ? 4 : prev));
+      }
+    };
+
+    const handleControllerChange = () => {
+      if (refreshing) return;
+      refreshing = true;
+      triggerReadyState();
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+    }
+
+    const updateSW = registerSW({
+      immediate: true,
+      onNeedRefresh() {
+        triggerReadyState();
+        sendBrowserUpdateNotification(
+          'AR Solutions Update Ready',
+          'A new software version is ready. Click Update Now to install directly.'
+        );
+      },
+      onOfflineReady() {},
+      onRegisteredSW(_swUrl, registration) {
+        if (!registration) return;
+        registrationRef.current = registration;
+
+        registration.addEventListener('updatefound', () => {
+          const installing = registration.installing;
+          if (!installing) return;
+          setUpdatePhase('downloading');
+          setStatusMessage('Downloading latest AR Solutions version…');
+
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              triggerReadyState();
+            }
+          });
+        });
+
+        void checkForUpdates(false);
+        intervalId = window.setInterval(() => {
+          void checkForUpdates(false);
+        }, 30_000);
+      },
+    });
+
+    updateSwFnRef.current = updateSW;
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForUpdates(false);
+      }
+    };
+    const handleOnline = () => {
+      void checkForUpdates(false);
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      if (intervalId) window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleOnline);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+      }
+    };
+  }, [checkForUpdates]);
+
+  useEffect(() => {
+    if (
+      installMode !== 'auto' ||
+      updatePhase !== 'ready' ||
+      autoReloadPaused ||
+      autoApplySeconds === null
+    ) {
+      return;
+    }
+    if (autoApplySeconds <= 0) {
+      void applyUpdateNow();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoApplySeconds((prev) => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [installMode, updatePhase, autoReloadPaused, autoApplySeconds, applyUpdateNow]);
+
+  const pauseAutoReload = useCallback(() => {
+    setAutoReloadPaused(true);
+    setAutoApplySeconds(null);
+  }, []);
+
+  const dismissJustUpdated = useCallback(() => {
+    setJustUpdated(null);
+  }, []);
+
+  const openUpdateModal = useCallback(() => {
+    setIsUpdateModalOpen(true);
+    void checkForUpdates(false);
+  }, [checkForUpdates]);
+
+  const closeUpdateModal = useCallback(() => {
+    setIsUpdateModalOpen(false);
+  }, []);
+
+  const requestNotificationPermission = useCallback(async (): Promise<
+    NotificationPermission | 'unsupported'
+  > => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return 'unsupported';
+    }
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+      if (result === 'granted') {
+        sendBrowserUpdateNotification(
+          'AR Solutions Update Alerts Enabled',
+          `You will receive notifications whenever a new version beyond v${CURRENT_VERSION} is released.`
+        );
+      }
+      return result;
+    } catch {
+      return Notification.permission;
+    }
+  }, []);
+
+  const hasRemoteUpdate = Boolean(
+    updatePhase === 'ready' ||
+      (remoteRelease &&
+        (remoteRelease.version !== CURRENT_VERSION ||
+          (remoteRelease.buildId && remoteRelease.buildId !== CURRENT_BUILD_ID)))
+  );
+
+  return (
+    <AppUpdateContext.Provider
+      value={{
+        currentVersion: CURRENT_VERSION,
+        currentBuildId: CURRENT_BUILD_ID,
+        updatePhase,
+        installMode,
+        pendingRelease,
+        remoteRelease,
+        hasRemoteUpdate,
+        justUpdated,
+        autoApplySeconds,
+        autoReloadPaused,
+        lastCheckedAt,
+        statusMessage,
+        isUpdatingNow,
+        isUpdateModalOpen,
+        notificationPermission,
+        checkForUpdates,
+        applyUpdateNow,
+        forceDirectUpdate,
+        setInstallMode,
+        pauseAutoReload,
+        dismissJustUpdated,
+        openUpdateModal,
+        closeUpdateModal,
+        requestNotificationPermission,
+      }}
+    >
+      {children}
+    </AppUpdateContext.Provider>
+  );
+}
+
+export function useAppUpdates(): AppUpdateContextValue {
+  const ctx = useContext(AppUpdateContext);
+  if (!ctx) {
+    throw new Error('useAppUpdates must be used within AppUpdateProvider');
+  }
+  return ctx;
+}
